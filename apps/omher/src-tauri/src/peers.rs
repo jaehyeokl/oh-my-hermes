@@ -1136,6 +1136,16 @@ fn connect_once(host: &str, port: Option<u16>, script: &[u8], bootstrap: Bootstr
 }
 
 impl Up {
+    /// Rule 47 only. The WebSocket and the Check / peer paths cannot write this pipe.
+    pub fn select_server(&mut self) {
+        if self.bootstrap.is_posix() {
+            if let Some(pipe) = self.stdin.as_mut() {
+                // Older bridges discard all input after the token. A lost signal grants nothing.
+                let _ = pipe.write_all(b"OMHER_REMOTE_ONLY_V1\n");
+            }
+        }
+    }
+
     /// The link's last output lines once its `ssh` has exited, `None` while it runs.
     pub fn ended(&mut self) -> Option<Vec<String>> {
         match self.child.try_wait() {

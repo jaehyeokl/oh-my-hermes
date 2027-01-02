@@ -1266,6 +1266,7 @@ export interface ComponentUpdate {
 }
 
 export interface HelloResult {
+  sshHandover?: string;
   bridge: "real" | "mock";
   version: string;
   hermes: { home: string; version?: string };

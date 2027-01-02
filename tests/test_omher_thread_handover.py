@@ -268,7 +268,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
 
 
-def native(frame):
+def native(frame, *, interactive=False):
     import subprocess
     with patch.object(sys, 'path', [str(Path(__file__).parent), *sys.path]):
         from _kanban_stock import isolated_stock_command, isolated_stock_env
@@ -285,7 +285,11 @@ def native(frame):
         _init_repo(home / 'storage')
         _commit_file(home / 'storage', 'save.py', 'VALUE = 1', 'fixture')
         env = isolated_stock_env(home, {**extra, 'OMH_HOME': str(home / 'omh')})
-        result = subprocess.run([command[0], '-P', str(Path(__file__).resolve().with_name('_thread_handover_native.py'))],
+        argv = [command[0], '-P', str(Path(__file__).resolve().with_name('_thread_handover_native.py'))]
+        if interactive:
+            subprocess.run([*argv, '--interactive', frame['thread']], cwd=home, env=env, check=True, timeout=60)
+            return
+        result = subprocess.run(argv,
                                 input=json.dumps(frame), text=True, cwd=home, env=env, capture_output=True, timeout=60)
         if result.returncode:
             raise AssertionError(result.stderr[-1600:])

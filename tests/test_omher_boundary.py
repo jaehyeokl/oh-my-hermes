@@ -1757,7 +1757,24 @@ class SubagentEvents(unittest.TestCase):
 
 
 class DocPins(unittest.TestCase):
-    def test_thread_handover_stages_only_on_the_local_connection(self) -> None:
+    def test_ssh_handover_requires_the_selected_link_and_private_socket(self) -> None:
+        self.assertIn("119.2. Only the selected POSIX SSH server", DOC.read_text(encoding="utf-8"))
+        rust = BRIDGE.parents[1] / "src-tauri" / "src"
+        remote = (rust / "remote.rs").read_text(encoding="utf-8")
+        peers = (rust / "peers.rs").read_text(encoding="utf-8")
+        self.assertEqual(remote.count("link.select_server();"), 1)
+        self.assertNotIn(".select_server();", peers)
+        self.assertIn("OMHER_REMOTE_ONLY_V1", peers)
+        source, _, methods = _bridge_ast()
+        for guard in ('os.environ.get("SSH_CONNECTION")', 'args.app and args.token_stdin', '"OMHER_REMOTE_ONLY_V1"'):
+            self.assertIn(guard, source)
+        body = ast.unparse(methods["op_thread_handover"])
+        for guard in ("ws is not self.ssh_owner", "self._ssh_desktop(ws)", "owners.get(source) == project",
+                      "read_session_cwds", "'ssh_payload'", "'reserved'", "not await owned()"):
+            self.assertIn(guard, body)
+        self.assertNotIn("thread.handover", ast.unparse(methods["_peer_op"]))
+
+    def test_thread_handover_stages_only_on_the_bound_connection(self) -> None:
         self.assertEqual(DOC.read_text(encoding="utf-8").count("\n119.1. `thread.handover`"), 1)
         source, _, methods = _bridge_ast()
         op = methods["op_thread_handover"]

@@ -1,5 +1,5 @@
 import type { BridgeError, BridgeEvent, EventName, EventOf, Op, OpParams, OpResult } from "./protocol";
-import { modeIsKnown, modeKnown, remoteOnly, wslMode } from "../app/remote";
+import { modeIsKnown, modeKnown, remoteOnly, serverMode, phonePage, wslMode } from "../app/remote";
 import { t } from "../i18n";
 import { mayRefuse, remoteRefusal, wslRefusal } from "./remoteOps";
 
@@ -108,6 +108,7 @@ export class BridgeClient {
   status: BridgeStatus = "closed";
   private ws: WebSocket | null = null;
   private seq = 0;
+  private handover?: { socket: WebSocket; mode: ReturnType<typeof serverMode>; ssh: string };
   private pending = new Map<string, Pending>();
   private handlers = new Map<string, Set<(ev: never) => void>>();
   private statusHandlers = new Set<(s: BridgeStatus) => void>();
@@ -212,6 +213,14 @@ export class BridgeClient {
   request<K extends Op>(op: K, params?: OpParams<K>, options?: { immediate: true; timeoutMs: number }): Promise<OpResult<K>> {
     // Remote-only mode's one outgoing filter (rule 47, remoteOps.ts): an op that could carry this computer's folder,
     // path or file bytes waits until the mode is known, and on a server it is refused here, before the socket
+    const mode = serverMode();
+    const relay = String(op) === "thread.handover";
+    const ssh = (params as { ssh?: string } | undefined)?.ssh;
+    if (relay && (this.held || !modeIsKnown() || phonePage() || (remoteOnly()
+      ? !ssh || this.handover?.socket !== this.ws || this.handover?.mode !== mode || this.handover.ssh !== ssh
+      : ssh !== undefined))) {
+      return Promise.reject({ code: "remote_only", message: t("remote.notHere"), sent: false });
+    }
     if (options && (this.held || (mayRefuse(op) && !modeIsKnown()))) {
       return Promise.reject({ code: "disconnected", message: "bridge not ready", sent: false });
     }
@@ -250,7 +259,7 @@ export class BridgeClient {
       return Promise.reject<OpResult<K>>({ code: "disconnected", message: "bridge is not connected", sent: false });
     }
     const id = `r${++this.seq}`;
-    const replyMs = options?.timeoutMs;
+    const replyMs = options?.timeoutMs ?? (relay ? 15000 : undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const pending = new Promise<OpResult<K>>((resolve, reject) => {
       this.pending.set(id, { resolve: resolve as (v: never) => void, reject, at: Date.now() });
@@ -267,7 +276,13 @@ export class BridgeClient {
         }, replyMs);
       }
     });
-    return replyMs !== undefined ? pending.finally(() => clearTimeout(timer)) : pending;
+    const reply = replyMs !== undefined ? pending.finally(() => clearTimeout(timer)) : pending;
+    if (op !== "hello" || mode.mode !== "remote") return reply;
+    return reply.then((result) => {
+      const ssh = (result as { sshHandover?: string }).sshHandover;
+      if (this.ws === ws && mode === serverMode()) this.handover = ssh ? { socket: ws, mode, ssh } : undefined;
+      return result;
+    });
   }
 
   on<K extends EventName>(event: K, handler: Handler<K>): () => void {

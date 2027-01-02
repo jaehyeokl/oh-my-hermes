@@ -127,6 +127,7 @@ pub fn clear_mode(home: &Path) -> Result<(), String> {
 
 /// A live link to the remote bridge. [`Up`] is the real one; tests use a stand-in.
 pub trait Link: Send {
+    fn select_server(&mut self) {}
     fn url(&self) -> String;
     /// The link's last output lines once it has ended, `None` while it runs.
     fn ended(&mut self) -> Option<Vec<String>>;
@@ -134,6 +135,9 @@ pub trait Link: Send {
 }
 
 impl Link for Up {
+    fn select_server(&mut self) {
+        Up::select_server(self);
+    }
     fn url(&self) -> String {
         self.url.clone()
     }
@@ -361,7 +365,8 @@ impl Remote {
             };
             let mut lived = None;
             let (kind, line) = match result {
-                Ok(link) => {
+                Ok(mut link) => {
+                    link.select_server();
                     let since = Instant::now();
                     let url = link.url();
                     let mut link = Some(link);

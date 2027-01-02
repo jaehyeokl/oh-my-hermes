@@ -21691,6 +21691,8 @@ class Bridge:
                  peer_call_timeout: float = PEER_CALL_TIMEOUT, read_only: bool = False):
         self.token = token
         self.local_desktop = False  # rule 108: peer launches and standalone bridges never opt in
+        self.ssh_handover = ""  # set only over the selected SSH process's private stdin
+        self.ssh_owner = None
         # a bridge no omher app started, pointed at the person's own Hermes home: reads only (GUARDED_READ_OPS)
         self.read_only = read_only
         # the one briefing job omher sets up itself (BOUNDARY rule 24): after the first bots.list, once per run
@@ -22183,6 +22185,8 @@ class Bridge:
             pass
         finally:
             self.clients.discard(ws)
+            if ws is self.ssh_owner:
+                self.ssh_owner = None
             phone = self.secure_pages.pop(ws, None)
             if phone is not None:
                 self._secure_gone[phone] = self.clock()
@@ -22287,7 +22291,14 @@ class Bridge:
                 raise BridgeError("real_home_guarded", REAL_HOME_REFUSAL.format(op=frame["op"], home=self.home))
             if frame["op"] not in SUGGESTION_PROFILE_OPS and isinstance(frame.get("bot"), str) and ":" in frame["bot"]:
                 fn = self._peer_op
-            if frame["op"] == "thread.handover":
+            if frame["op"] == "hello" and self.ssh_handover and fn != self._peer_op:
+                out = await self.op_hello(frame)
+                if self._ssh_desktop(ws) and (self.ssh_owner is None or self.ssh_owner is ws):
+                    if self.ssh_owner is None:
+                        self.ssh_owner = ws
+                        self.ssh_handover = self.ssh_handover[:32] + uuid.uuid4().hex
+                    out["sshHandover"] = self.ssh_handover
+            elif frame["op"] == "thread.handover":
                 out = await self.op_thread_handover(frame, ws)
             elif frame["op"] == "chat.approval_mode":
                 out = await self.op_approval_mode(frame, ws)
@@ -28236,7 +28247,7 @@ class Bridge:
                             if sid:
                                 sids.add(sid)
             for sid in sids:
-                session_projects[sid] = pid
+                session_projects[sid] = pid if session_projects.get(sid, pid) == pid else ""
             projects.append({
                 "id": pid,
                 "name": name,
@@ -28276,9 +28287,16 @@ class Bridge:
         return {"supported": supported, "projects": projects, "session_projects": session_projects}
 
     async def op_thread_handover(self, p, ws) -> dict:
-        """Local composer only. A lookup cannot submit, even after reconnect."""
+        """A recorded desktop thread. A lookup cannot submit, even after reconnect."""
         bot, source = p.get("bot"), p.get("thread")
-        if (not self.local_desktop or self.read_only or ws not in self.clients or p.get("phone")
+        ssh = self.ssh_handover
+        if ssh:
+            if (ws is not self.ssh_owner or not self._ssh_desktop(ws) or p.get("ssh") != ssh
+                    or set(p) - {"op", "id", "bot", "thread", "project", "ticket", "text", "ssh"}):
+                return {"state": "session"}
+        elif not self.local_desktop or "ssh" in p:
+            return {"state": "session"}
+        if (self.read_only or ws not in self.clients or p.get("phone")
                 or not isinstance(bot, str) or not PROFILE_ID.fullmatch(bot)):
             return {"state": "session"}
         conn = self.conns.get(bot)
@@ -28296,6 +28314,8 @@ class Bridge:
             from omh.plugin_bundle.omh import thread_handover as relay
         except ImportError:
             return {"state": "disabled"}
+        if ssh and (not ticket[11:].startswith(ssh[:12]) or not hasattr(relay.Binding, "matches")):
+            return {"state": "session"}
         sending = "text" in p
         if sending:
             text = p["text"]
@@ -28313,7 +28333,8 @@ class Bridge:
         main = conn.main_id
 
         def attached():
-            return (ws in self.clients and self.conns.get(bot) is conn and conn.client is client
+            return (ws in self.clients and not self.read_only and ssh == self.ssh_handover
+                    and self.conns.get(bot) is conn and conn.client is client and conn.name == bot
                     and main and main == conn.main_id == conn.main_stored and not conn.last_reset_target
                     and conn.connected and conn.folders.get(source) is chat and chat.cwd == cwd
                     and self._is_thread(conn, source) and source not in conn.archiving_threads
@@ -28324,17 +28345,34 @@ class Bridge:
         targets = [row for row in projects if row["id"] == project and not row["is_auto"]]
         if len(targets) != 1 or mapping.get(source, project) != project:
             return {"state": "project"}
+
+        async def owned():
+            if source not in await asyncio.to_thread(thread_record_ids, self.omher_home, bot):
+                return False
+            saved = await asyncio.to_thread(read_session_cwds, home, [source])
+            _, live, owners = await self._fetch_bot_projects(conn)
+            return (saved.get(source) == cwd and owners.get(source) == project and os.path.isabs(cwd)
+                    and cwd in targets[0]["folders"] and os.path.isdir(cwd)
+                    and [row for row in live if row["id"] == project] == targets)
+
+        if ssh and not await owned():
+            return {"state": "project"}
         if not attached():
             return {"state": "session"}
         params = dict(session_id=main, source=source, project=project, ticket=ticket)
+        if ssh:
+            params["ssh_server"] = ssh[:32]
+        field = "ssh_payload" if ssh else "payload"
         if sending:
             payload = json.dumps({"words": match[1], "references": refs, "folders": targets[0]["folders"]}, ensure_ascii=False)
             if len(payload) > 32000:
                 return {"state": "context"}
-            binding = relay.Binding(home, bot, source, main, project, ticket)
+            binding = relay.Binding(home, bot, source, main, project, ticket, **({"server": ssh[:32]} if ssh else {}))
             try:
                 if await asyncio.to_thread(binding.issue, payload):
-                    params["payload"] = payload
+                    params[field] = payload
+                elif ssh and not await asyncio.to_thread(binding.matches, payload):
+                    return {"state": "context"}
             except (OSError, ValueError):
                 return {"state": "session"}
         if not attached():
@@ -28346,7 +28384,15 @@ class Bridge:
         if not attached():
             return {"state": "checking"}
         state = reply.get("state")
-        if state == "staged" and "payload" in params:
+        if state == "staged" and field in params:
+            if ssh:
+                # A reserved SSH marker cannot start a turn, even if the stage reply was lost.
+                if reply.get("ssh_server") != ssh[:32] or not await owned() or not attached():
+                    await asyncio.to_thread(binding.transition, "reserved", "session")
+                    return {"state": "session"}
+                if not await asyncio.to_thread(binding.transition, "reserved", "staged") or not attached():
+                    await asyncio.to_thread(binding.transition, "staged", "session")
+                    return {"state": "session"}
             receipt = await self._submit(conn, main, relay.PREFIX + ticket, ticket, queued=True)
             if not isinstance(receipt, dict) or receipt.get("status") not in ("queued", "started", "streaming"):
                 return {"state": "checking"}
@@ -28356,6 +28402,8 @@ class Bridge:
         if state == "filed":
             board, task = reply["board"], reply["task"]
             row = (await self.op_kanban_show(dict(bot=bot, task=task, board=board)))["task"]
+            if ssh and (not await owned() or not attached()):
+                return {"state": "session"}
             return {"state": state, "board": board, "task": task, "title": row["title"],
                     "project": targets[0]["name"], "status": row["status"]}
         return {"state": state if state in ("session", "disabled", "project", "clarify", "context", "queued", "reviewing") else "checking"}
@@ -28891,6 +28939,22 @@ class Bridge:
                 or set(p) - {"id", "op", "component", "mode"}):
             raise BridgeError("bad_request", "Choose a local component and check mode.")
         return await asyncio.to_thread(component_update, self.home, component, mode)
+
+    def _ssh_desktop(self, ws):
+        headers = getattr(getattr(ws, "request", None), "headers", None) or getattr(ws, "request_headers", {})
+        return (not self.local_desktop and not self.read_only and ws in self.clients and not self._is_phone_ws(ws)
+                and headers.get("origin") in ("tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"))
+
+    def select_ssh_server(self):
+        if self.local_desktop or self.read_only:
+            return
+        try:
+            _ensure_omh_importable()
+            from omh.plugin_bundle.omh import thread_handover as relay
+            self.ssh_handover = relay.ssh_server_id()
+            self.ssh_owner = None
+        except (ImportError, OSError, AttributeError, ValueError):
+            self.ssh_handover = ""
 
     async def op_hello(self, p) -> dict:
         hermes = {"home": str(self.home)}
@@ -33330,9 +33394,11 @@ class Bridge:
 
 # ---------------------------------------------------------------- entry point
 
-def _watch_stdin(loop, stop: asyncio.Event) -> None:
+def _watch_stdin(loop, stop: asyncio.Event, server=None) -> None:
     def run():
         try:
+            if server is not None and _token_from_stdin() == "OMHER_REMOTE_ONLY_V1":
+                loop.call_soon_threadsafe(server.select_ssh_server)
             while os.read(0, 4096):
                 pass
         except OSError:
@@ -33383,7 +33449,9 @@ async def amain(args) -> int:
     loop = asyncio.get_running_loop()
     _stop_on_signals(loop, stop)
     if args.exit_on_stdin_eof:
-        _watch_stdin(loop, stop)
+        selected = (args.app and args.token_stdin and not bridge.local_desktop and not read_only
+                    and os.name == "posix" and os.environ.get("SSH_CONNECTION"))
+        _watch_stdin(loop, stop, bridge if selected else None)
     print("OMHER_BRIDGE_READY " + json.dumps({"port": port}), flush=True)
     await stop.wait()
     await bridge.close()

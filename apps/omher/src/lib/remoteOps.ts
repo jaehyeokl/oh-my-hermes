@@ -33,6 +33,7 @@ export type OpRule =
   | { send: "always"; why: string }
   /** Never sent on a server: it is a local-only or desktop-only operation. */
   | { send: "never"; key: Key; why: string }
+  | { send: "handover"; key: Key; why: string }
   /** Refused on a server when `field` is given (it holds this computer's folder or bytes); sent without it. */
   | { send: "without"; field: string; key: Key; why: string };
 
@@ -270,7 +271,7 @@ export const REMOTE_OPS: Record<PageOp, OpRule> = {
   "thread.project": { send: "without", field: "cwd", key: FOLDER, why: "only the server resolves the project id" },
   "thread.list": ok("bot name only"),
   "thread.open": ok("a thread id the server listed"),
-  "thread.handover": { send: "never", key: HERE, why: "local desktop thread composer only" },
+  "thread.handover": { send: "handover", key: HERE, why: "selected SSH desktop and registered Space only" },
   "thread.move": { send: "never", key: FOLDER, why: "cwd is a folder path; moving a thread's workspace stays on the computer hosting the bot" },
   "projects.list": ok("bot name only"),
   "thread.remove": ok("a thread id the server listed"),
@@ -308,6 +309,14 @@ export function remoteRefusal(op: string, params: Record<string, unknown> | unde
   if (!r) return HERE;
   if (r.send === "always") return null;
   if (r.send === "never") return r.key;
+  if (r.send === "handover") {
+    if (!params || Object.keys(params).some((k) => !["bot", "thread", "project", "ticket", "ssh", "text"].includes(k))) return r.key;
+    const { bot, thread, project, ticket, ssh, text } = params;
+    return typeof ssh === "string" && /^[a-f0-9]{64}$/.test(ssh) && typeof bot === "string" && !!bot && !bot.includes(":") &&
+      typeof thread === "string" && !!thread && typeof project === "string" && !!project &&
+      typeof ticket === "string" && /^\d{10}-[a-f0-9]{32}$/.test(ticket) && ticket.slice(11, 23) === ssh.slice(0, 12) &&
+      (!("text" in params) || (typeof text === "string" && text.length <= 8000 && /^\/handover[ \t\n]+\S/.test(text))) ? null : r.key;
+  }
   return given(params?.[r.field]) ? r.key : null;
 }
 

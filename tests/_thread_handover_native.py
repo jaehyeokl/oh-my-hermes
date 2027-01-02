@@ -22,7 +22,8 @@ def run():
     from omh.plugin_bundle.omh import main_session as chat, rpc_surface
     from omh.plugin_bundle.omh.hooks import tool_hooks
 
-    frame = json.load(sys.stdin)
+    interactive = sys.argv[1:2] == ['--interactive']
+    frame = dict(thread=sys.argv[2], bot='default') if interactive else json.load(sys.stdin)
     source, bot, main = frame['thread'], frame['bot'], 'main'
     repo = home / 'storage'
     with projects.connect_closing() as con:
@@ -49,9 +50,19 @@ def run():
             return {'status':'queued'}
 
     desktop = bridge.Bridge(token='test', hermes_home=home)
-    socket = object()
+    class Socket:
+        request_headers = {'origin': 'tauri://localhost'}
+
+        async def send(self, raw):
+            self.reply = json.loads(raw)
+
+    socket = Socket()
     desktop.clients = {socket}
-    desktop.local_desktop = True
+    desktop.local_desktop = not (interactive or frame.pop('remote_fixture', False))
+    if not desktop.local_desktop:
+        desktop.select_ssh_server()
+        asyncio.run(desktop._handle_frame(socket, '{"id":"1","op":"hello"}'))
+        assert socket.reply['result']['sshHandover'] == desktop.ssh_handover
     conn = bridge.Conn(dict(name=bot, path=str(home)))
     desktop.conns[bot] = conn
     conn.client = Gateway()
@@ -59,10 +70,20 @@ def run():
     conn.in_turn = True
     conn.folders[source] = bridge.FolderChat(source, str(repo), source, source, kind='thread')
     bridge.record_thread(desktop.omher_home, bot, source)
-    frame['project'] = pid
+    if interactive:
+        print(json.dumps(dict(hello=socket.reply['result'], project=pid)), flush=True)
+        frame = json.loads(input())
+        assert frame['project'] == pid and frame['thread'] == source and frame['bot'] == bot
+    else:
+        frame['project'] = pid
+        if not desktop.local_desktop:
+            frame['ssh'] = desktop.ssh_handover
+            frame['ticket'] = frame['ticket'][:11] + frame['ssh'][:12] + frame['ticket'][-20:]
 
     def send(p):
-        return asyncio.run(desktop.op_thread_handover(p, socket))
+        asyncio.run(desktop._handle_frame(socket, json.dumps({'id': 'test', 'op': 'thread.handover', **p})))
+        assert socket.reply['ok'], socket.reply
+        return socket.reply['result']
 
     result = send(frame)
     assert result['state'] == 'queued', result
@@ -77,7 +98,8 @@ def run():
             'messages':[{'role':'user','content':sent[0]}],
             'tools':[{'name':k} for k in ('kanban_create','write_file','terminal')]})['request']
         prompt = tools['messages'][-1]['content']
-        context = json.loads(prompt.splitlines()[-1])
+        # The host can append its tool narrowing note after the relay envelope.
+        context, = [json.loads(line) for line in prompt.splitlines() if line.startswith('{"source":')]
         assert context['latest'] == frame['text'][10:] and context['source'] == source
         assert 'secret log' not in prompt
         decision, = [line for kind, line in context['references'] if kind == 'prior user' and line.startswith('Decision B')]
@@ -103,7 +125,13 @@ def run():
             assert p['task'] == task.id and p['board'] == 'default' and p['bot'] == bot
             return {'task': dict(title=task.title, status=task.status)}
         desktop.op_kanban_show = show
-        receipt = send(frame)
+        if interactive:
+            # Lose the submit response. Only accept a real status request from the UI now.
+            lookup = json.loads(input())
+            assert 'text' not in lookup and lookup['ticket'] == frame['ticket']
+            receipt = send(lookup)
+        else:
+            receipt = send(frame)
         assert receipt['task'] == task.id and receipt['state'] == 'filed', receipt
         assert send({k:v for k,v in frame.items() if k != 'text'}) == receipt
         assert len(sent) == len(db.list_tasks(con)) == 1

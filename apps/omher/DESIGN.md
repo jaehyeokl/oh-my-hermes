@@ -342,6 +342,10 @@ An empty bot chat shows the face at 112 with one line and a few first messages. 
 
 One button beside the model. While the bot asks for approval it is as quiet as its neighbours: a shield and the rule. It takes amber only when actions run without asking: "No approval" from the profile, or a filled "YOLO ON". Never outline the off state.
 
+### Project Space handover receipts
+
+Keep the receipt in the originating thread beside the composer, including when that thread lives on the selected SSH server. Use the existing quiet status line for an uncertain or queued request. Check receipt reads the ticket; it never sends the instruction again. Show the project, title, status and task link only after the board confirms the card. Hide receipts immediately on a server or thread change. No project path picker, server toggle, second send button or peer shortcut belongs here.
+
 ### Selected-text quote
 
 A selection within one completed Bot Chat answer can show one compact action above the selection (below it if clipped). Borrow the OpenClaw reference’s near-selection placement and single-line button treatment, not its palette or other actions. Use omher’s opaque `--pop`, `--line`, `--ink` and `--r` tokens, with the standard focus ring and no animation. Activating the button stages a removable “1 quote” chip above the message field, like the reference’s comment chip. The quoted text is available in the chip’s preview, separate from the draft. Focus returns to the composer; the action never sends. Selections spanning messages or outside visible answer text show no action.

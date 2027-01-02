@@ -7,7 +7,8 @@
 // 4. reduced motion: no glyph animates (getAnimations().length === 0);
 // 5. x -> confirm -> the row goes (thread.remove); Cancel keeps it and sends nothing.
 // Shots (taken first): OMHER_SHOTS=<dir> -> threads-{menu,states-dark,states-light,confirm}.png
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { captureThreadShots } from "./screenshots";
 import { expect, test, type Page } from "@playwright/test";
 import { mockReply, mockPort, mockResetHook, restoreKamiHook } from "./bridge-client";
@@ -151,6 +152,108 @@ test("a bound thread receipt opens the confirmed card", async ({ page }) => {
   await expect(page.getByRole("dialog").getByText(/Exclude A and UI changes/).first()).toBeVisible();
   expect(opened).toContain(`default/default/${receipt.task}`);
   expect(sent).toBe(1);
+});
+
+async function selectFixtureServer(page: Page) {
+  await page.addInitScript((port) => {
+    Object.assign(window, { __OMHER_BRIDGE_URL__: async () => {
+      const source = "/src/app/remote.ts";
+      (await import(source)).noteServerMode({ mode: "remote", host: "fixture" });
+      return `ws://127.0.0.1:${port}/?token=e2e`;
+    } });
+  }, mockPort());
+}
+
+test("SSH Space: never evict a pending ticket to admit another send", async ({ page }) => {
+  const { threads: [id] } = await mock("mock.threads", { bot: "default", threads: [{ title: "Plan", cwd: "/work/demo" }] });
+  await mock("mock.projects", { bot: "default", projects: [{ id: "demo", name: "Demo", path: "/work/demo", folders: ["/work/demo"] }], session_projects: { [id]: "demo" } });
+  await selectFixtureServer(page);
+  const sent: string[] = [];
+  await page.routeWebSocket(`ws://127.0.0.1:${mockPort()}/**`, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((raw) => {
+      const p = JSON.parse(String(raw));
+      const answer = (result: unknown) => ws.send(JSON.stringify({ id: p.id, ok: true, result }));
+      if (p.op === "hello") return answer({ bridge: "real", hermes: { home: "/demo" }, sshHandover: "a".repeat(64) });
+      if (p.op !== "thread.handover") return server.send(raw);
+      if (p.text) sent.push(p.text);
+      answer({ state: "queued" });
+    });
+  });
+  await setup(page);
+  await page.getByTestId("bot-default").click();
+  await page.getByTestId(`thread-row-${id}`).click();
+  const box = page.getByTestId("thread-chat").getByTestId("composer");
+  for (let i = 1; i <= 8; ++i) {
+    await box.fill(`/handover Check ${i}`);
+    await box.press("Enter");
+    await expect(page.getByTestId("handover-receipt")).toHaveCount(i);
+  }
+  await box.fill("/handover Check 9");
+  await box.press("Enter");
+  await expect(box).toHaveValue("/handover Check 9", { timeout: 1200 });
+  expect(sent).toHaveLength(8);
+});
+
+test("SSH Space: a lost send response resolves through the original ticket on stock Kanban", async ({ page }) => {
+  test.skip(!process.env.OMH_TEST_HERMES_STOCK_REPO, "requires the isolated stock board fixture");
+  const { threads: [id] } = await mock("mock.threads", { bot: "default", threads: [{ title: "Plan", cwd: "/work/demo" }] });
+  const script = "import sys; from tests.test_omher_thread_handover import native; native(dict(thread=sys.argv[1]), interactive=True)";
+  const child = spawn("python3", ["-c", script, id], { cwd: "../..", stdio: ["pipe", "pipe", "inherit"] });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  try {
+    const { hello, project } = JSON.parse((await lines.next()).value);
+    await mock("mock.projects", { bot: "default", projects: [{ id: project, name: "Demo", path: "/work/demo", folders: ["/work/demo"] }], session_projects: { [id]: project } });
+    await selectFixtureServer(page);
+    let submissions = 0;
+    let lookups = 0;
+    let stock: any;
+    let pending: Promise<any> | undefined;
+    await page.routeWebSocket(`ws://127.0.0.1:${mockPort()}/**`, (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage(async (raw) => {
+        const p = JSON.parse(String(raw));
+        const answer = (result: unknown) => ws.send(JSON.stringify({ id: p.id, ok: true, result }));
+        if (p.op === "hello") return answer(hello);
+        if (p.op === "thread.handover") {
+          if (p.text) {
+            submissions++;
+            child.stdin.write(`${raw}\n`);
+            return; // deliberately lose the acknowledgement
+          }
+          if (++lookups === 1) return answer({ state: "session" }); // a status read can beat admission
+          if (!pending) {
+            child.stdin.end(`${raw}\n`);
+            pending = lines.next().then((line) => JSON.parse(line.value));
+          }
+          stock = await pending;
+          return answer(stock.receipt);
+        }
+        if (p.op === "kanban.show" && stock) {
+          expect([p.bot, p.board, p.task]).toEqual(["default", "default", stock.receipt.task]);
+          return answer({ board: p.board, task: { ...stock.receipt, id: p.task, body: stock.body, assignee: "default", events: [], comments: [], parents: [], children: [] } });
+        }
+        server.send(raw);
+      });
+    });
+    await setup(page);
+    await page.getByTestId("bot-default").click();
+    await page.getByTestId(`thread-row-${id}`).click();
+    const box = page.getByTestId("thread-chat").getByTestId("composer");
+    await box.fill("/handover Use B for save and regression only.");
+    await box.press("Enter");
+    const line = page.getByTestId("handover-receipt");
+    await expect(line).toBeVisible();
+    await line.getByText("Check receipt").click();
+    await expect.poll(() => lookups).toBe(1);
+    await box.fill("/handover Use B for save and regression only.");
+    await box.press("Enter");
+    await line.getByText(/Atomic save/).click();
+    await expect(page.getByRole("dialog").getByText(/Exclude A and UI changes/).first()).toBeVisible();
+    expect([submissions, stock.submissions, stock.cards]).toEqual([1, 1, 1]);
+  } finally {
+    child.stdin.end();
+  }
 });
 
 function runStock(frame: unknown) {

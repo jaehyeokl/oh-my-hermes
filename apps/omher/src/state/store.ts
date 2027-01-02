@@ -3219,6 +3219,7 @@ function reduceAction(state: AppState, a: Action): AppState {
           ...state,
           conn: a.status,
           connectionId: state.connectionId + 1,
+          hello: state.hello?.sshHandover ? null : state.hello,
           ownerScope: a.ownerScope ?? null,
           ownerScopeSettled: a.ownerScopeSettled ?? true,
         };
@@ -6176,8 +6177,11 @@ export function createStore(bridge: BridgeLike, opts: StoreOptions = {}): Store 
    *  the list again for the prompts that may have arrived meanwhile. */
   const resync = async () => {
     for (const k of Object.keys(modelsLoadedAt)) delete modelsLoadedAt[k];
-    const helloJob = !state.hello
-      ? bridge.request("hello", {}).then((hello) => dispatch({ type: "hello", hello }), () => {})
+    const connection = state.connectionId;
+    const helloJob = !state.hello || remoteOnly()
+      ? bridge.request("hello", {}).then((hello) => {
+          if (state.connectionId === connection && state.conn === "open") dispatch({ type: "hello", hello });
+        }, () => {})
       : null;
     let firstBots = false;
     let back: ReturnType<typeof forBots> | null = null;

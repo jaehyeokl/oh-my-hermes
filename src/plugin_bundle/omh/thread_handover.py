@@ -54,6 +54,25 @@ def _store():
         os.close(parent)
 
 
+def ssh_server_id() -> str:
+    """Opaque namespace shared by reconnects to this private receipt store, not a credential."""
+    with _store() as folder:
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            fd = os.open('server-id', flags | os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(os.urandom(16))
+        with os.fdopen(os.open('server-id', flags | os.O_RDONLY, dir_fd=folder), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                    or info.st_nlink != 1 or info.st_size != 16):
+                raise PermissionError('Invalid server namespace')
+            return stream.read(16).hex()
+
+
 def _expire(folder: int, now: float) -> None:
     with os.scandir(folder) as entries:
         removed = 0
@@ -78,10 +97,12 @@ class Binding:
     main: str
     project: str
     ticket: str
+    server: str = ""
 
     @property
     def identity(self) -> str:
-        return digest(str(self.home.resolve()), self.bot, self.source, self.main, self.project, self.ticket)
+        parts = (str(self.home.resolve()), self.bot, self.source, self.main, self.project, self.ticket)
+        return digest("ssh-v1", self.server, *parts) if self.server else digest(*parts)
 
     @contextmanager
     def _record(self, *, create: bool = False):
@@ -122,6 +143,10 @@ class Binding:
             return False
         return True
 
+    def matches(self, text: str) -> bool:
+        with self._record() as row:
+            return row['payload'] == digest(text)
+
     def consume(self, text: str) -> bool:
         with self._record() as row:
             if row["state"] != "waiting" or row["payload"] != digest(text) or time.time() - int(self.ticket[:10]) > _LIFETIME:
@@ -140,7 +165,7 @@ class Binding:
         with self._record() as row:
             state = row['state']
             board = row.get('board')
-        if state == 'staged':
+        if state in ('staged', 'reserved'):
             return {'state': 'checking'}
         if state in ('waiting', 'queued', 'reviewing') and time.time() - int(self.ticket[:10]) > _LIFETIME:
             return {'state': 'checking'}
@@ -225,12 +250,17 @@ def stage(params, *, session_id=None, **kwargs):
         bot = current_profile_name('default')
         if not session_id or main_session._title(home, session_id) != 'Bot Chat':
             return {'state': 'session'}
-        b = Binding(home, bot, params['source'], session_id, params['project'], params['ticket'])
+        server = params.get('ssh_server', '')
+        b = Binding(home, bot, params['source'], session_id, params['project'], params['ticket'], server)
         if not b.source or b.source == session_id or not b.project:
             return {'state': 'session'}
-        if 'payload' not in params:
+        if 'ssh_server' in params:
+            if server != ssh_server_id() or not b.ticket[11:].startswith(server[:12]):
+                return {'state': 'session'}
+        field = 'ssh_payload' if 'ssh_server' in params else 'payload'
+        if field not in params:
             return b.status()
-        payload = params['payload']
+        payload = params[field]
         if not isinstance(payload, str) or len(payload) > 32000:
             return {'state': 'context'}
         with b._record() as row:
@@ -251,9 +281,9 @@ def stage(params, *, session_id=None, **kwargs):
                     del _pending[ticket]
             if len(_pending) >= 128 or b.ticket in _pending or not b.consume(payload):
                 return {'state': 'checking'}
-            b.transition('checking', 'staged')
+            b.transition('checking', 'reserved' if 'ssh_server' in params else 'staged')
             _pending[b.ticket] = Request(b, request.words, request.context, project)
-        return {'state': 'staged'}
+        return {'state': 'staged', **({'ssh_server': server} if 'ssh_server' in params else {})}
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error, ImportError):
         return {'state': 'session'}
 

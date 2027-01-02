@@ -105,6 +105,26 @@ describe("the page's one outgoing filter (rule 47)", () => {
     await expect(send(b, "bots.set_avatar", { bot: "kami", clear: true })).resolves.toEqual({});
   });
 
+  it("binds the only remote handover envelope to this socket's hello", async () => {
+    noteServerMode({ mode: "remote", host: "demo" });
+    const { b, sock } = await client();
+    const p = { bot: "kami", thread: "alpha", project: "p_alpha", ssh: "a".repeat(64), ticket: `1234567890-${"a".repeat(32)}` };
+    const op = "thread.handover";
+    await expect(send(b, op, p)).rejects.toMatchObject({ sent: false });
+    const hello = b.request("hello", {});
+    const { id } = JSON.parse(sock.sent[0]);
+    sock.onmessage?.({ data: JSON.stringify({ id, ok: true, result: { sshHandover: p.ssh } }) });
+    await hello;
+    for (const extra of [{ ssh: undefined }, { ssh: "b".repeat(64) }, { cwd: "/private" }, { text: "/handover " }, { bot: "peer:kami" }])
+      await expect(send(b, op, { ...p, ...extra })).rejects.toMatchObject({ sent: false });
+    await send(b, op, { ...p, text: "/handover Verify only" });
+    await send(b, op, p);
+    expect(sentOps(sock).map((row) => row.op)).toEqual(["hello", op, op]);
+    noteServerMode({ mode: "remote", host: "other" });
+    await expect(send(b, op, p)).rejects.toMatchObject({ sent: false });
+    b.close();
+  });
+
   it("on a server: an op the audit does not name is refused", async () => {
     noteServerMode({ mode: "remote", host: "demo@vps" });
     const { b, sock } = await client();

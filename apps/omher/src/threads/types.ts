@@ -80,7 +80,7 @@ export interface HandoverReceipt {
 }
 
 export interface ThreadOps {
-  "thread.handover": { params: { bot: string; thread: string; project: string; ticket: string; text?: string }; result: HandoverReceipt };
+  "thread.handover": { params: { bot: string; thread: string; project: string; ticket: string; text?: string; ssh?: string }; result: HandoverReceipt };
   "thread.create": { params: { bot: string; title?: string; cwd?: string; key?: string }; result: ThreadRow & ThreadModel };
   "thread.project": { params: { bot: string; project_id: string; key: string }; result: ThreadRow & ThreadModel };
   "thread.list": { params: { bot: string; watch_only?: boolean }; result: { threads: ThreadRow[]; watch_only?: true; partial?: boolean } };
